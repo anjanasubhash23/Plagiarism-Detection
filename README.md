@@ -5,8 +5,9 @@ sentence came from and infer the chain of transformations used to disguise it, w
 confidence score and evidence. It's built to stay robust when an adversarial attacker
 agent stacks evasions on top of each other.
 
-**Status: Phase 0 (audit and restructure).** The corpus is extracted and documented.
-There is no detection code yet.
+**Status: Phase 1.** Two pieces are in place: a canonicaliser that undoes Unicode tricks and
+maps Devanagari, Hinglish and Urdu to one phonetic key, and an evasion toolkit of 9 stackable
+attacks. There is no source-tracing detector yet.
 
 ## Layout
 
@@ -17,8 +18,13 @@ data/corpus/manifest.jsonl       one row per document: ids, counts, duplicates, 
 data/resources/lemmas.tsv        merged hand-made lemma pairs    (NOT approved; unused)
 data/resources/synonyms.tsv      merged hand-made synonym pairs  (NOT approved; unused)
 data/resources/review_notes.tsv  hand-written reasons for flagged pairs
-scripts/                         build_corpus.py, build_resources.py, corpus_report.py
-src/srot/                        the package (empty for now)
+data/llm_cache/                  cached LLM answers (makes LLM attacks reproducible)
+scripts/                         build_corpus.py, build_resources.py, corpus_report.py,
+                                 demo_attacks.py
+src/srot/canonical.py            clean-up, sentence split, script detection, phonetic key
+src/srot/transliterate.py        script conversion (aksharamukha + Urdu letter table)
+src/srot/llm.py                  the only module that calls an LLM; disk cache
+src/srot/attacks/                one function per evasion + chain()
 legacy/                          the old prototype, unchanged (see legacy/README.md)
 DECISIONS.md                     why things are the way they are
 ```
@@ -33,7 +39,12 @@ uv run ruff check . && uv run ruff format --check .
 uv run python scripts/build_corpus.py      # regenerate data/corpus (deterministic)
 uv run python scripts/build_resources.py   # regenerate data/resources/*.tsv
 uv run python scripts/corpus_report.py     # print the corpus report
+uv run python scripts/demo_attacks.py      # 4 attack chains on one sentence
 ```
+
+LLM attacks (paraphrase, translation, LLM synonyms) need a key once. Run
+`cp .env.example .env`, set `ANTHROPIC_API_KEY`, and answers are then cached in
+`data/llm_cache/`. Python 3.11–3.13 is supported; aksharamukha doesn't import on 3.14.
 
 ## Reviewing the lexicons
 

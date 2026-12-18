@@ -118,3 +118,181 @@ it; that belongs to the detection phases.
 - **Dependencies:** none at runtime; `pytest` and `ruff` are the only dev dependencies. Each
   later dependency must be used by code in the same phase.
 - **Secrets:** `.env` is git-ignored now, ahead of the LLM client module.
+
+## Phase 1: Canonicaliser and evasion toolkit
+
+### D13. Canonical form = cleaned text + phonetic key + script + evidence
+`canonicalize_sentence()` returns four things:
+- **`text`:** the cleaned surface text, for display and exact matching.
+- **`key`:** a phonetic consonant skeleton that is the same for the Devanagari, Hinglish and
+  Urdu versions of a sentence.
+- **`script`:** the script of the *input*.
+- **`changes`:** human-readable evidence of everything that had to be undone, e.g.
+  `removed invisible zero-width space: 2` or `removed nukta: 7`.
+
+Keeping text and key separate means we never have to pretend we can turn Hinglish back
+into correct Devanagari; we only need it to *match*.
+
+### D14. Clean-up rules, and what each one costs
+They apply in this order, to every script:
+1. **NFKC, not the NFC the brief asked for.** NFKC is NFC plus folding of compatibility forms:
+   fullwidth `ｒａｍ`, ligatures, Arabic presentation forms. All of these are obfuscation tools,
+   and Devanagari is unaffected beyond what NFC already does. Like NFC, it splits precomposed
+   nukta letters (`ज़` U+095B) into base + nukta, so both encodings become identical.
+2. **Invisible characters:** every Unicode *format* character (category Cf: ZWSP, ZWNJ, ZWJ,
+   soft hyphen, BOM, word joiner, bidi controls, tag characters), plus variation selectors and
+   the combining grapheme joiner. A rule based on a category stays complete without a
+   hand-maintained list. Cost: ZWJ/ZWNJ have legitimate rendering uses in Devanagari and Urdu,
+   but they never change which word is written.
+3. **Homoglyphs:**
+   - Devanagari two-character sequences that render like one vowel letter (`अ+ा` looks like
+     `आ`), taken from the Unicode Standard's "do not use" table for Devanagari.
+   - Cyrillic/Greek letters that look identical to Latin ones (`а` vs `a`).
+4. **Nukta removed.** Hindi writers use it inconsistently (`ज़मीन`/`जमीन` both appear in the
+   corpus), and adding it is an obfuscation trick. Cost: `ड़`/`ड` and `ज़`/`ज` merge, on both
+   sides of every comparison.
+5. **Chandrabindu → anusvara**, and nasal consonant + virama → anusvara, *only before a stop*
+   (`हिन्दी` = `हिंदी`, `सम्बन्ध` = `संबंध`). The restriction matters: `जन्म` and `अन्य` are
+   pronounced with a full n and must not change.
+6. **Punctuation:** pipe, `॥` and Urdu `۔` become `।`; curly quotes and dashes become plain ones.
+   **Digits:** Devanagari, Urdu and Arabic-Indic digits become ASCII.
+
+### D15. Split first, then clean
+`canonicalize(text)` splits the raw text into sentences before cleaning, so every change is
+recorded against the sentence it was found in. The splitter accepts every danda variant
+(`।`, `|`, `॥`, `۔`), so a disguised full stop can't hide a sentence boundary.
+
+### D16. Script detection
+- **Letter majority:** Devanagari, Perso-Arabic or Latin letters.
+- **Latin is split into Hinglish vs English** by counting very frequent function words from
+  two short lists:
+  - Words that are frequent in *both* languages are left out of both lists: `he` (है), `the`
+    (थे), `to` (तो), `is` (इस), `me` (में), `or` (और), `so` (सो), `we` (वे), `are` (अरे). In my
+    first version they made Hinglish sentences vote "English".
+  - Ties, often 0–0 in short sentences, go to Hinglish. Real English sentences almost always
+    contain a listed word; short Hinglish ones often don't.
+- **Measured:** all 1677 generated Hinglish sentences were detected as Hinglish.
+- **Limitation:** English detection is only checked on a few hand-written sentences until the
+  LLM translation attacks produce real English data.
+
+### D17. The phonetic key: a consonant skeleton
+Every script is reduced to Latin letters, and then one function (`latin_key`) reduces each
+word as follows:
+- **Dropped:** vowels, `y`, `v`/`w`, `h`, `~`.
+- **Merged:** `x→ks`, `z→j`, `q→k`, `f→p`; `m` before `p`/`b` becomes `n`.
+- **Collapsed:** doubled letters become one.
+
+Why throw so much away: these are exactly the things the three scripts disagree on.
+- **Urdu doesn't write short vowels,** and uses `ی`/`و`/`ہ` both as consonants and as vowels.
+- **Hinglish writers spell vowels, vowel length and aspiration however they like**
+  (`dashrath`/`dasharath`, `kaa`/`ka`).
+
+Consonants, in order, are what all three keep.
+
+**The cost is collisions:** different words can share a key. Measured on random pairs of
+*unrelated* corpus sentences (D20), the median similarity is 0.33, the 99th percentile 0.54,
+and the maximum 1.00, because very short sentences can collide. Phase 2 matching must
+therefore not trust the key alone for short sentences.
+
+### D18. Transliteration libraries: aksharamukha, plus our own Urdu letter table
+- **aksharamukha** does Devanagari → ITRANS (the start of both the key and the Hinglish attack)
+  and Devanagari → Urdu (the Urdu attack).
+- **indic-transliteration** was evaluated. Its Devanagari → Latin is good, but it has no Urdu
+  support, so it would only have added a second dependency.
+- **Urdu → key uses our own table** (about 40 letters, in `transliterate.py`), because
+  aksharamukha's Urdu *reader* expects fully vowel-marked text. On everyday Urdu, it leaves
+  half the letters unconverted:
+
+  ```
+  کرشن نے دونوں پکشوں کو  ->  کرشن ने दोनों پکशों को
+  ```
+
+  Since the key only needs consonants, and Urdu writes every consonant, a direct letter table
+  is both simpler and more reliable. For the same reason, `to_urdu_script` strips the vowel
+  marks aksharamukha adds, to look like Urdu people actually write.
+- **Costs of aksharamukha:**
+  - 18 transitive packages, including `pykakasi` (Japanese), `fonttools` and `lxml`. All are
+    pure Python or ship wheels, so this is fine on a Hugging Face CPU Space.
+  - About 60 `SyntaxWarning`s on first import, which we silence.
+  - It imports `ast.Str`, which **Python 3.14 removed**, so the project now declares
+    `requires-python = ">=3.11,<3.14"`.
+
+### D19. Where unification breaks
+These are known failures, kept rather than patched with rules that would break something
+else:
+- **Hinglish spelling is open-ended.** The key absorbs vowel and aspiration differences, but
+  not consonant-level choices: `ladka`/`larka` (ड़ as d or r), `skool` vs `school` for स्कूल,
+  English loanwords spelled the English way, and numbers written as words.
+- **ज्ञ:** Hinglish writes `gyan`, Devanagari romanises as `j~nAna`. Any rewrite rule (`gy↔jn`)
+  also fires on vowel-less Urdu, where `g+y` (`گیا` gaya) and `j+n` (`جنکے` jinke) are adjacent
+  in very common words. I tried one, and it broke `गया`. So no rule: Hinglish `gyan` and ज्ञान
+  key differently.
+- **Final nasals:** Hinglish often drops them (`me` for में, `dono` for दोनों), costing one
+  letter in the key.
+- **Collisions** (D17): the key alone can't distinguish very short sentences.
+- **The Hinglish benchmark is partly circular.** `transliterate_hinglish` is rule-based, and
+  its spelling variations are ones the key was designed to absorb. The 0.99 below is an upper
+  bound. Real Hinglish (human-written, or LLM-written via `llm.py`) is needed before claiming
+  robustness, which is a task for the evaluation phase.
+
+### D20. Measured: how close the canonical key comes back (all 559 sentences × 3 seeds)
+| Attack | Min | 5th percentile | Median | Mean |
+|---|---|---|---|---|
+| `unicode_obfuscate` | 1.00 | 1.00 | 1.00 | 1.000 |
+| `to_urdu_script` | 0.97 | 1.00 | 1.00 | 1.000 |
+| `transliterate_hinglish` | 0.83 | 0.95 | 1.00 | 0.990 |
+| `transliterate_hinglish` → `unicode_obfuscate` | 0.83 | 0.95 | 1.00 | 0.990 |
+| *unrelated sentence pairs (5000)* | | | 0.33 | 99th percentile 0.54, max 1.00 |
+| *unrelated, both ≥ 8 words* | | | 0.35 | 99th percentile 0.54, max 0.70 |
+
+The similarity is difflib's ratio over the key characters. Obfuscation is undone *exactly*:
+same text, same key. The tests assert slightly looser versions of these numbers on every 4th
+sentence.
+
+### D21. Attacks are plain functions with one signature; `chain()` stacks them
+- **Signature:** every attack is `f(text, rng, **options) -> Attacked(text, steps)`. There's no
+  base class or registry; options are bound with `functools.partial`.
+- **Randomness:** the `random.Random` passed in is the only source, so `(text, attacks, seed)`
+  reproduces a chain exactly.
+- **Records:** each `Step` stores the name, a readable detail, and the facts needed to replay
+  or grade it: swapped word pairs, the English pivot of a back-translation, counts of each
+  Unicode trick. This list is the ground truth that later phases will try to recover.
+- **Per-attack choices:**
+  - **`verbatim_partial`** copies one contiguous run of words.
+  - **`sentence_reorder`** shuffles sentences, or the clauses of a single sentence.
+  - **`synonym_swap`** uses **only human-approved** `synonyms.tsv` rows (none yet, so with the
+    lexicon alone it changes nothing, by design), optionally plus LLM-proposed in-context
+    synonyms.
+  - **`to_urdu_script`** produces vowel-less Urdu (D18).
+  - **`unicode_obfuscate`** uses only tricks that `clean()` undoes; a test checks this on the
+    corpus.
+  - **`translate_en_to_hi`** refuses non-English input. On a Hindi corpus it only becomes
+    useful once English sources exist; `back_translate` (hi → en → hi) covers the
+    translation route for now.
+
+### D22. One LLM client, with every answer cached on disk
+- **`src/srot/llm.py` is the only code that calls a model.** The provider and model are read
+  from `.env` (a 10-line reader, so no `python-dotenv`). `.env.example` documents the keys.
+- **Model:** `claude-opus-5-5` through the official `anthropic` SDK (2.7.0), at
+  `effort: "low"`. Rewriting one sentence is simple, and low effort keeps it fast and cheap.
+- **Refusal fallback:** turned on (`fallbacks: "default"`), so if a safety classifier declines,
+  the API retries on a fallback model within the same call. Benchmark text about epics and
+  wars could trip a classifier.
+- **Why the cache exists:** current models don't accept `temperature` (API version
+  2026-10-21), so the same prompt can give a different answer on each run. The *first* answer
+  is cached under `data/llm_cache/`, keyed by a SHA-256 of provider, model, system prompt,
+  prompt, effort and a cache version. That makes attacks and evaluations reproducible, re-runs
+  free, and offline runs possible. The cache is meant to be committed.
+- **`SROT_LLM_OFFLINE=1`** turns a cache miss into a clear `LLMUnavailable` error instead of
+  an API call.
+- **Missing credentials:** with none at all, SDK 2.x raises a plain `TypeError` ("Could not
+  resolve authentication method"), which I found by testing. We convert it to
+  `LLMUnavailable` with instructions. The demo shows this message for chains 3–4 until a key
+  is set.
+- **Tests never reach a real model.** An autouse fixture gives every test an empty temporary
+  cache and offline mode; LLM tests swap the provider for a fake.
+
+### Still open
+- **Sentence splitting for the six unpunctuated Mahabharat documents** (D8) is still undecided.
+- **The LLM-dependent chains haven't produced real output yet,** because there are no
+  credentials on this machine.
